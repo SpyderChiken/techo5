@@ -787,15 +787,6 @@ func (d *device) stream(stop chan struct{}, frame func(bayer []byte)) {
 	// blanking after each frame starts. One written late has the sensor fill the same slot again, and
 	// the slot handed on next still holds the frame from a whole rotation before.
 	defer raiseLoopPriority()()
-	// Spare Go processors while the loop runs. When its sleep ends the loop's goroutine needs a
-	// processor (a P) before it can run a line, and with the encoder, development and the interface
-	// keeping every one busy it waited up to a preemption slice (10 ms) for one, whatever its thread's
-	// priority: the next target was written late (measured: 34 to 67 wake-ups a minute more than 2 ms
-	// late, up to 37 ms, with music playing and a stream encoding). With spares the kernel decides who
-	// runs, and it runs this thread first (loopNice). The cost is a few more threads for it to choose from.
-	procs := runtime.GOMAXPROCS(0)
-	runtime.GOMAXPROCS(procs + spareProcs)
-	defer runtime.GOMAXPROCS(procs)
 	free := make(chan []byte, handoff)
 	handed := make(chan []byte, handoff)
 	for range handoff {
@@ -918,9 +909,6 @@ func (d *device) stream(stop chan struct{}, frame func(bayer []byte)) {
 // handoff is how many copied frames may wait for the work behind the capture loop: one being worked
 // on and one waiting, 4.8 MB on a Show 5.
 const handoff = 2
-
-// spareProcs is how many Go processors are added while the capture loop runs (see stream).
-const spareProcs = 4
 
 // sleepHere sleeps the calling thread in the kernel, so the wake is the kernel's and not a Go timer's:
 // a timer is run by another thread at the default priority, which waits its turn behind whatever keeps
