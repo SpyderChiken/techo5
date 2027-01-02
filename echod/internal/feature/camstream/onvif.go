@@ -78,6 +78,8 @@ type envelope struct {
 		Inner struct {
 			XMLName      xml.Name
 			ProfileToken string `xml:"ProfileToken"`
+			// ConfigurationToken is what the calls for one configuration name it by, rather than a profile.
+			ConfigurationToken string `xml:"ConfigurationToken"`
 		} `xml:",any"`
 	} `xml:"Body"`
 }
@@ -135,7 +137,11 @@ func (f *Feature) onvif(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	body, ok := f.answer(op, env.Body.Inner.ProfileToken, requestHost(r), r.URL.Path == mediaPath)
+	token := env.Body.Inner.ProfileToken
+	if token == "" {
+		token = env.Body.Inner.ConfigurationToken
+	}
+	body, ok := f.answer(op, token, requestHost(r), r.URL.Path == mediaPath)
 	if !ok {
 		fault(w, http.StatusBadRequest, "ter:ActionNotSupported", op+" is not offered")
 		return
@@ -228,6 +234,26 @@ func (f *Feature) answer(op, profile, host string, media bool) (string, bool) {
 			}
 		}
 		return `<trt:GetProfileResponse>` + p.xml("trt:Profile") + `</trt:GetProfileResponse>`, true
+	// The configurations a recorder asks for one by one as it adopts a camera (UniFi Protect does, and
+	// wants an H.264 encoder configuration with its key frame interval and the range it could be set in).
+	case "GetVideoSourceConfigurations":
+		return `<trt:GetVideoSourceConfigurationsResponse>` + f.profileFor(profile).sourceXML("trt:Configurations") +
+			`</trt:GetVideoSourceConfigurationsResponse>`, true
+	case "GetVideoSourceConfiguration":
+		return `<trt:GetVideoSourceConfigurationResponse>` + f.profileFor(profile).sourceXML("trt:Configuration") +
+			`</trt:GetVideoSourceConfigurationResponse>`, true
+	case "GetVideoEncoderConfigurations", "GetCompatibleVideoEncoderConfigurations":
+		var b strings.Builder
+		for _, p := range f.profiles() {
+			b.WriteString(p.encoderXML("trt:Configurations"))
+		}
+		return `<trt:` + op + `Response>` + b.String() + `</trt:` + op + `Response>`, true
+	case "GetVideoEncoderConfiguration":
+		return `<trt:GetVideoEncoderConfigurationResponse>` + f.profileFor(profile).encoderXML("trt:Configuration") +
+			`</trt:GetVideoEncoderConfigurationResponse>`, true
+	case "GetVideoEncoderConfigurationOptions":
+		return `<trt:GetVideoEncoderConfigurationOptionsResponse>` + f.profileFor(profile).optionsXML() +
+			`</trt:GetVideoEncoderConfigurationOptionsResponse>`, true
 	case "GetVideoSources":
 		w, h := size()
 		return fmt.Sprintf(`<trt:GetVideoSourcesResponse><trt:VideoSources token="camera"><tt:Framerate>%d</tt:Framerate>
@@ -305,18 +331,59 @@ func (f *Feature) profiles() []profile {
 }
 
 func (p profile) xml(tag string) string {
+	return fmt.Sprintf(`<%s token="%s" fixed="true"><tt:Name>%s</tt:Name>
+%s
+%s
+</%s>`, tag, p.token, p.token, p.sourceXML("tt:VideoSourceConfiguration"), p.encoderXML("tt:VideoEncoderConfiguration"), tag)
+}
+
+// profileFor is the profile a request's token names, by its own or by its encoder configuration's: the
+// first, the JPEG one, for none or one it does not know.
+func (f *Feature) profileFor(token string) profile {
+	all := f.profiles()
+	for _, p := range all {
+		if p.token == token || p.codec == token {
+			return p
+		}
+	}
+	return all[0]
+}
+
+// sourceXML is the profile's video source configuration, under the element tag.
+func (p profile) sourceXML(tag string) string {
+	return fmt.Sprintf(`<%s token="camera"><tt:Name>camera</tt:Name><tt:UseCount>1</tt:UseCount>
+<tt:SourceToken>camera</tt:SourceToken><tt:Bounds x="0" y="0" width="%d" height="%d"/></%s>`, tag, p.w, p.h, tag)
+}
+
+// encoderXML is the profile's video encoder configuration, under the element tag. An H.264 one has what
+// ONVIF requires of it: its key frame interval and profile, and the multicast it does not offer.
+func (p profile) encoderXML(tag string) string {
 	own := ""
 	if p.encoding == "H264" {
-		own = fmt.Sprintf("<tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>%s</tt:H264Profile></tt:H264>", p.betweenKeys, p.h264)
+		own = fmt.Sprintf("<tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>%s</tt:H264Profile></tt:H264>"+
+			"<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"+
+			"<tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>", p.betweenKeys, p.h264)
 	}
-	return fmt.Sprintf(`<%s token="%s" fixed="true"><tt:Name>%s</tt:Name>
-<tt:VideoSourceConfiguration token="camera"><tt:Name>camera</tt:Name><tt:UseCount>1</tt:UseCount>
-<tt:SourceToken>camera</tt:SourceToken><tt:Bounds x="0" y="0" width="%d" height="%d"/></tt:VideoSourceConfiguration>
-<tt:VideoEncoderConfiguration token="%s"><tt:Name>%s</tt:Name><tt:UseCount>1</tt:UseCount>
+	return fmt.Sprintf(`<%s token="%s"><tt:Name>%s</tt:Name><tt:UseCount>1</tt:UseCount>
 <tt:Encoding>%s</tt:Encoding><tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
 <tt:Quality>%d</tt:Quality><tt:RateControl><tt:FrameRateLimit>%d</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>
-<tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl>%s<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>
-</%s>`, tag, p.token, p.token, p.w, p.h, p.codec, p.codec, p.encoding, p.w, p.h, p.quality, p.fps, p.bitrate, own, tag)
+<tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl>%s<tt:SessionTimeout>PT60S</tt:SessionTimeout></%s>`,
+		tag, p.codec, p.codec, p.encoding, p.w, p.h, p.quality, p.fps, p.bitrate, own, tag)
+}
+
+// optionsXML is what the profile's encoder configuration could be set to: only what it is, as nothing is set
+// from a recorder.
+func (p profile) optionsXML() string {
+	res := fmt.Sprintf(`<tt:ResolutionsAvailable><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:ResolutionsAvailable>`, p.w, p.h)
+	if p.encoding == "H264" {
+		return fmt.Sprintf(`<trt:Options><tt:QualityRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:QualityRange><tt:H264>%s
+<tt:GovLengthRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:GovLengthRange><tt:FrameRateRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:FrameRateRange>
+<tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange><tt:H264ProfilesSupported>%s</tt:H264ProfilesSupported>
+</tt:H264></trt:Options>`, p.quality, p.quality, res, p.betweenKeys, p.betweenKeys, p.fps, p.fps, p.h264)
+	}
+	return fmt.Sprintf(`<trt:Options><tt:QualityRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:QualityRange><tt:JPEG>%s
+<tt:FrameRateRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:FrameRateRange><tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>
+</tt:JPEG></trt:Options>`, p.quality, p.quality, res, p.fps, p.fps)
 }
 
 // tokenOK is whether a request's UsernameToken is the stream's login, as a digest made within skew of now,

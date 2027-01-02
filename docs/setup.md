@@ -631,6 +631,11 @@ A 1st gen Show 5 whose kernel has the MT8163's H.264 encoder serves the camera a
 login and under the same rules. The two viewers are counted over both streams. A recorder keeps it as it is, with
 `-c:v copy`.
 
+To add it to **UniFi Protect**, which takes only H.264 from a third-party camera: turn on **Camera streaming**
+and **Camera discovery (ONVIF)**, set the camera login, then in Protect open Settings → Advanced, turn on
+discovery of third-party cameras, and adopt the Show with that login. The device answers the ONVIF calls for
+each stream's video source and encoder configuration, by its profile's token or its encoder configuration's.
+
 A recorder that adds cameras by ONVIF can take it from `http://<device address>:8181/onvif/device_service`
 with the same login: one profile (a second, `h264`, where there is an H.264 stream), its stream, and its snapshot while **Camera web access** is on. The
 snapshot is the camera page's `/camera.jpg`, which takes the same login and lights the green dot while

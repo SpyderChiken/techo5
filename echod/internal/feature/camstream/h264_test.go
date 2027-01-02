@@ -1,7 +1,9 @@
 package camstream
 
 import (
+	"encoding/xml"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,5 +245,50 @@ func TestPacedNextTakesTheNewest(t *testing.T) {
 	close(stopped)
 	if _, ok := pacedNext(p, frames, stopped); ok {
 		t.Fatal("a frame after the stop")
+	}
+}
+
+// A recorder adopting the camera asks for its configurations one by one (UniFi Protect does): each is answered for
+// the stream it names, by its profile's token or its encoder configuration's.
+func TestONVIFAnswersTheConfigurationCalls(t *testing.T) {
+	f, _, _ := h264Server(t)
+	for _, c := range []struct {
+		op, token string
+		want      []string
+	}{
+		{"GetVideoSourceConfigurations", "", []string{`<trt:GetVideoSourceConfigurationsResponse>`, `token="camera"`, `width="800" height="600"`}},
+		{"GetVideoSourceConfiguration", "h264", []string{`<trt:GetVideoSourceConfigurationResponse>`, `width="960" height="540"`}},
+		{"GetVideoEncoderConfigurations", "", []string{`token="jpeg"`, `token="h264"`, "<tt:Encoding>JPEG<", "<tt:Encoding>H264<"}},
+		{"GetCompatibleVideoEncoderConfigurations", "main", []string{`token="jpeg"`, `token="h264"`}},
+		{"GetVideoEncoderConfiguration", "h264", []string{`<trt:GetVideoEncoderConfigurationResponse>`, `token="h264"`, "<tt:GovLength>50<",
+			">Baseline<", "<tt:Multicast>", "<tt:BitrateLimit>1200<"}},
+		{"GetVideoEncoderConfiguration", "jpeg", []string{`token="jpeg"`, "<tt:Encoding>JPEG<"}},
+		{"GetVideoEncoderConfigurationOptions", "h264", []string{"<tt:H264>", "<tt:GovLengthRange><tt:Min>50<", "<tt:FrameRateRange><tt:Min>25<",
+			"<tt:H264ProfilesSupported>Baseline<"}},
+		{"GetVideoEncoderConfigurationOptions", "main", []string{"<tt:JPEG>"}},
+	} {
+		body, ok := f.answer(c.op, c.token, "192.0.2.10", true)
+		if !ok {
+			t.Errorf("%s %q: not offered", c.op, c.token)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(body, w) {
+				t.Errorf("%s %q: no %s in %s", c.op, c.token, w, body)
+			}
+		}
+	}
+	// Every answer is well-formed XML.
+	for _, op := range []string{"GetProfiles", "GetVideoEncoderConfigurations", "GetVideoEncoderConfigurationOptions", "GetVideoSourceConfigurations"} {
+		body, _ := f.answer(op, "h264", "192.0.2.10", true)
+		d := xml.NewDecoder(strings.NewReader(`<r xmlns:trt="t" xmlns:tt="u">` + body + `</r>`))
+		for {
+			if _, err := d.Token(); err != nil {
+				if err != io.EOF {
+					t.Errorf("%s is not well-formed: %v", op, err)
+				}
+				break
+			}
+		}
 	}
 }
